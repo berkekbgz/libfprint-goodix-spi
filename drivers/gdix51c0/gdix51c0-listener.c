@@ -60,6 +60,7 @@ struct Gdix51c0Listener
    * during the listener's write() so partial-write interleaving with reads
    * cannot happen. */
   GMutex spi_lock;
+  gboolean image_ack_pending;  /* protected by spi_lock */
 
   /* dispatch_lock protects queues[] and is paired with cond. */
   GMutex   dispatch_lock;
@@ -170,6 +171,14 @@ listener_drain_irq_high (Gdix51c0Listener *self)
       guint8 *payload = gdix51c0_spi_read_typed (self->dev, self->spi_fd,
                                                  &outer_type, &n, &err);
 
+      /* IRQ can stay high across the image ACK and readout on MRGF-XX.
+       * Stop here, before publishing the ACK, so the next loop iteration
+       * cannot clock the sensor while the capture thread is waking up. */
+      if (self->image_ack_pending && payload && n && payload[0] == GDIX51C0_PKT_READ)
+        {
+          self->image_ack_pending = FALSE;
+          g_atomic_int_set (&self->suppress, 1);
+        }
       g_mutex_unlock (&self->spi_lock);
 
       if (!payload)
@@ -285,7 +294,7 @@ listener_thread_main (gpointer user_data)
 
           (void) read (self->wake_fd, &wake_count, sizeof (wake_count));
           poll_fds[1].revents = 0;
-          continue;
+          /* Recheck the level even if the only edge came during readout. */
         }
 
       if (poll_fds[0].revents & POLLIN)
@@ -431,7 +440,22 @@ gdix51c0_listener_set_suppress (Gdix51c0Listener *self, gboolean on)
 {
   if (!self)
     return;
-  g_atomic_int_set (&self->suppress, on ? 1 : 0);
+  if (!on && gdix51c0_is_mrgf ())
+    {
+      /* Serialize disarming with a late ACK on the timeout path. */
+      g_mutex_lock (&self->spi_lock);
+      self->image_ack_pending = FALSE;
+      gboolean resume = g_atomic_int_compare_and_exchange (&self->suppress, 1, 0);
+      g_mutex_unlock (&self->spi_lock);
+
+      if (resume)
+        {
+          while (eventfd_write (self->wake_fd, 1) < 0 && errno == EINTR)
+            continue;
+        }
+    }
+  else
+    g_atomic_int_set (&self->suppress, on ? 1 : 0);
 }
 
 static gboolean
@@ -439,6 +463,7 @@ gdix51c0_listener_write_internal (Gdix51c0Listener *self,
                                   const guint8     *payload,
                                   gsize             payload_len,
                                   gboolean          initial_submit,
+                                  gboolean          suppress_after_ack,
                                   GError          **error)
 {
   /* gfspi!SpiSendDataToDevice calls Sleep(1) once before the initial WDF
@@ -450,6 +475,7 @@ gdix51c0_listener_write_internal (Gdix51c0Listener *self,
   gboolean ok = gdix51c0_spi_write (self->dev, self->spi_fd,
                                     GDIX51C0_PKT_WRITE,
                                     payload, payload_len, error);
+  self->image_ack_pending = ok && suppress_after_ack;
   g_mutex_unlock (&self->spi_lock);
   return ok;
 }
@@ -461,7 +487,7 @@ gdix51c0_listener_write (Gdix51c0Listener *self,
                          GError          **error)
 {
   return gdix51c0_listener_write_internal (self, payload, payload_len,
-                                            TRUE, error);
+                                            TRUE, FALSE, error);
 }
 
 gboolean
@@ -472,6 +498,10 @@ gdix51c0_listener_send_ack (Gdix51c0Listener *self,
                             GError          **error)
 {
   g_autoptr(GError) local_error = NULL;
+  gboolean capture = payload_len > 0 &&
+                     (payload[0] == GDIX51C0_CMD_IMAGE_T0 ||
+                      payload[0] == GDIX51C0_CMD_IMAGE_T1) &&
+                     gdix51c0_is_mrgf ();
 
   gdix51c0_listener_drain_cmd (self, GDIX51C0_PKT_READ);
 
@@ -493,7 +523,7 @@ gdix51c0_listener_send_ack (Gdix51c0Listener *self,
 #endif
 
       if (!gdix51c0_listener_write_internal (self, payload, payload_len,
-                                              attempt == 1, error))
+                                              attempt == 1, capture, error))
         {
 #ifdef GOODIX_SPI_DEVELOPER
           g_atomic_int_set (&self->fault_drop_ack_armed, 0);
@@ -513,6 +543,9 @@ gdix51c0_listener_send_ack (Gdix51c0Listener *self,
                   label, ack_len, attempt);
           return TRUE;
         }
+
+      if (capture)
+        gdix51c0_listener_set_suppress (self, FALSE);
 
       /* The Windows resend is specific to ACK timeout.  A stopped listener
        * or another hard I/O error must still escape immediately. */

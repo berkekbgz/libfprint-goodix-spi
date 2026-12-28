@@ -43,6 +43,12 @@ gdix51c0_bio_write (BIO *b, const char *buf, int len)
   GError *error = NULL;
 
   BIO_clear_retry_flags (b);
+  /* Match command spacing and discard edges left by the preceding read. */
+  if (gdix51c0_is_mrgf ())
+    {
+      g_usleep (1000);
+      gdix51c0_irq_drain (tls->irq_req, tls->irq_events);
+    }
   if (!gdix51c0_spi_write (tls->dev, tls->spi_fd, GDIX51C0_PKT_READ /* 0xb0 */,
                         (const guint8 *) buf, (gsize) len, &error))
     {

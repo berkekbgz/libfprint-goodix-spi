@@ -70,6 +70,31 @@ gdix51c0_make_payload_packet (guint8 type, const guint8 *data, gsize data_len,
 
 /* ---------------- SPI sync I/O ---------------- */
 
+/* The MateBook X Pro MRGF-XX shares its GDIX51C0 and GPIO offsets with
+ * the 16s. Select its timing only when both DMI attributes match.
+ * Based on Sergey Nikulin's MRGF-XX work (snikulin/libfprint-goodix-spi
+ * at ddd4843) and SPI pacing from OumaymaMouloudi and anasmadrhar (#9). */
+gboolean
+gdix51c0_is_mrgf (void)
+{
+  static gsize initialized;
+  static gboolean mrgf;
+
+  if (g_once_init_enter (&initialized))
+    {
+      g_autofree char *vendor = NULL;
+      g_autofree char *product = NULL;
+
+      mrgf = g_file_get_contents ("/sys/class/dmi/id/sys_vendor", &vendor, NULL, NULL) &&
+             g_str_equal (g_strchomp (vendor), "HUAWEI") &&
+             g_file_get_contents ("/sys/class/dmi/id/product_name", &product, NULL, NULL) &&
+             g_str_equal (g_strchomp (product), "MRGF-XX");
+      g_once_init_leave (&initialized, 1);
+    }
+
+  return mrgf;
+}
+
 gboolean
 gdix51c0_spi_write (FpDevice *dev, int spi_fd,
                  guint8 outer_type,
@@ -89,6 +114,9 @@ gdix51c0_spi_write (FpDevice *dev, int spi_fd,
     }
   if (payload_len == 0)
     return TRUE;
+  /* On MRGF-XX the MCU can miss the payload on back-to-back CS cycles. */
+  if (gdix51c0_is_mrgf ())
+    g_usleep (10000);
   n = write (spi_fd, payload, payload_len);
   if ((gsize) n != payload_len)
     {
@@ -188,10 +216,9 @@ gdix51c0_spi_read (FpDevice *dev, int spi_fd, gsize *out_len, GError **error)
   return gdix51c0_spi_read_typed (dev, spi_fd, NULL, out_len, error);
 }
 
-guint8 *
-gdix51c0_spi_read_typed (FpDevice *dev, int spi_fd,
-                         guint8 *out_type,
-                         gsize *out_len, GError **error)
+static guint8 *
+gdix51c0_spi_read_packet (int spi_fd, guint8 *out_type, gsize *out_len,
+                          gboolean *idle, GError **error)
 {
   /*
    * Clock reads as full-duplex transfers filled with 0xff. Do not use plain
@@ -199,13 +226,16 @@ gdix51c0_spi_read_typed (FpDevice *dev, int spi_fd,
    * produce corrupted/truncated payload bytes, which makes decrypted image
    * frames look like noise even when the command sequence is correct.
    */
-  (void) dev;
-
   guint8 hdr[4];
   gboolean saw_all_zero = FALSE;
   gboolean saw_all_ff = FALSE;
+  const gboolean mrgf = gdix51c0_is_mrgf ();
+  const guint attempts = mrgf ? 6 : 4;
 
-  for (guint attempt = 0; attempt < 4; attempt++)
+  if (idle)
+    *idle = FALSE;
+
+  for (guint attempt = 0; attempt < attempts; attempt++)
     {
       if (!gdix51c0_spi_xfer_read (spi_fd, hdr, sizeof (hdr), error))
         return NULL;
@@ -216,13 +246,16 @@ gdix51c0_spi_read_typed (FpDevice *dev, int spi_fd,
       if (!saw_all_zero && !saw_all_ff)
         break;
 
-      if (attempt + 1 == 4)
+      if (attempt + 1 == attempts)
         break;
 
       fp_dbg ("gdix51c0: SPI read saw idle %s header, retrying",
               saw_all_ff ? "all-FF" : "all-zero");
       g_usleep (5000 + attempt * 10000);
     }
+
+  if (idle)
+    *idle = saw_all_zero || saw_all_ff;
 
   if (saw_all_zero)
     {
@@ -292,6 +325,9 @@ gdix51c0_spi_read_typed (FpDevice *dev, int spi_fd,
       return NULL;
     }
 
+  if (mrgf)
+    g_usleep (1500);
+
   /* ACK and response packets may be queued back-to-back in one IRQ-high
    * window. Read exactly the advertised length so this transfer cannot consume
    * the following packet's header. */
@@ -309,6 +345,15 @@ gdix51c0_spi_read_typed (FpDevice *dev, int spi_fd,
     *out_type = hdr[0];
 
   return payload;
+}
+
+guint8 *
+gdix51c0_spi_read_typed (FpDevice *dev, int spi_fd,
+                         guint8 *out_type,
+                         gsize *out_len, GError **error)
+{
+  (void) dev;
+  return gdix51c0_spi_read_packet (spi_fd, out_type, out_len, NULL, error);
 }
 
 /* ---------------- IRQ + reset ---------------- */
@@ -357,7 +402,13 @@ gdix51c0_irq_wait (struct gpiod_line_request *irq_req,
     }
 
   if ((value == GPIOD_LINE_VALUE_ACTIVE) == target_high)
-    return TRUE;
+    {
+      /* An edge for this level can still be queued on MRGF-XX. It must
+       * not satisfy a later wait for a different transaction. */
+      if (gdix51c0_is_mrgf ())
+        gdix51c0_irq_drain (irq_req, event_buf);
+      return TRUE;
+    }
 
   for (;;)
     {
@@ -408,7 +459,11 @@ gdix51c0_irq_wait (struct gpiod_line_request *irq_req,
         }
 
       if ((value == GPIOD_LINE_VALUE_ACTIVE) == target_high)
-        return TRUE;
+        {
+          if (gdix51c0_is_mrgf ())
+            gdix51c0_irq_drain (irq_req, event_buf);
+          return TRUE;
+        }
     }
 
   value = gpiod_line_request_get_value (irq_req, irq_offset);
@@ -1103,6 +1158,59 @@ gdix51c0_cmd_single_resp_level (Gdix51c0Bus *bus,
 }
 
 /* ---- PSK (re)provisioning ---------------------------------------- */
+
+/* MRGF-XX can acknowledge a flash write and then return only idle filler.
+ * Never resend an acknowledged write for a missing reply. The caller must
+ * still verify the stored digest independently before accepting the write. */
+static gboolean
+gdix51c0_mrgf_write_for_verify (Gdix51c0Bus *bus, const guint8 *pkt,
+                                gsize len, GError **error)
+{
+  g_autoptr(GError) irq_error = NULL;
+
+  if (!gdix51c0_cmd_send_and_ack (bus, pkt, len, FALSE, "provision-psk-write", error))
+    return FALSE;
+
+  /* The reply may share the ACK's high level or arrive on a second edge. */
+  if (!gdix51c0_irq_wait (bus->irq_req, bus->irq_events, FALSE, bus->irq_offset,
+                          100000, "provision-psk-ack-fall", &irq_error))
+    {
+      if (!g_error_matches (irq_error, G_IO_ERROR, G_IO_ERROR_TIMED_OUT))
+        goto irq_failed;
+      g_clear_error (&irq_error);
+    }
+
+  if (gdix51c0_irq_wait (bus->irq_req, bus->irq_events, TRUE, bus->irq_offset,
+                         1500000, "provision-psk-response", &irq_error))
+    {
+      gboolean idle = FALSE;
+      g_autoptr(GError) read_error = NULL;
+      g_autofree guint8 *reply =
+        gdix51c0_spi_read_packet (bus->spi_fd, NULL, NULL, &idle, &read_error);
+
+      if (!reply && !idle)
+        {
+          g_propagate_error (error, g_steal_pointer (&read_error));
+          return FALSE;
+        }
+      if (reply && reply[0] != pkt[0])
+        {
+          g_set_error (error, G_IO_ERROR, G_IO_ERROR_INVALID_DATA,
+                       "gdix51c0: unexpected write response 0x%02x", reply[0]);
+          return FALSE;
+        }
+    }
+  else if (!g_error_matches (irq_error, G_IO_ERROR, G_IO_ERROR_TIMED_OUT))
+    goto irq_failed;
+
+  g_usleep (350000);  /* Allow the MCU to finish committing the write. */
+  return TRUE;
+
+irq_failed:
+  g_propagate_error (error, g_steal_pointer (&irq_error));
+  return FALSE;
+}
+
 /*
  * Push a freshly-wrapped PSK WB to the MCU (cmd 0xe0 register-write to
  * 0xbb010003), matching the recovered Windows register-write contract.
@@ -1140,7 +1248,12 @@ gdix51c0_provision_psk (Gdix51c0Bus *bus,
   pkt = gdix51c0_make_payload_packet (0xe0, data, data_len, &pkt_len);
 
   fp_info ("gdix51c0: provisioning PSK WB -> MCU 0xbb010003 (%zu B)", data_len);
-  if (!gdix51c0_cmd_ack_resp (bus, pkt, pkt_len, "provision-psk-write", error))
+  if (verify && gdix51c0_is_mrgf ())
+    {
+      if (!gdix51c0_mrgf_write_for_verify (bus, pkt, pkt_len, error))
+        return FALSE;
+    }
+  else if (!gdix51c0_cmd_ack_resp (bus, pkt, pkt_len, "provision-psk-write", error))
     return FALSE;
 
   if (!verify)
