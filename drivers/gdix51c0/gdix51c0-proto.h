@@ -14,6 +14,9 @@
 
 G_BEGIN_DECLS
 
+/* Board timing is independent of the sensor ID shared with the MateBook 16s. */
+gboolean gdix51c0_is_mrgf (void);
+
 /* ---- Packet construction ----------------------------------------- */
 /*
  * Wire format (matches python make_header_packet / make_payload_packet):

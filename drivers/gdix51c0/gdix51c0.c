@@ -3358,9 +3358,10 @@ gdix51c0_capture_image_raw (FpiDeviceGdix51c0 *self,
   /* Empirically required caller-level gap between the asynchronous FDT-down
    * event and the initial image setmode.  OnRetryCaptureIMG instead submits
    * 0x20 immediately after its synchronous FDT-manual result; the transport's
-   * own official 1 ms delay remains in both paths. */
+   * own official 1 ms delay remains in both paths. The MRGF-XX power
+   * button reports touch before contact has settled. */
   if (!retry_image)
-    g_usleep (10000);
+    g_usleep (cmd == GDIX51C0_CMD_IMAGE_T1 && gdix51c0_is_mrgf () ? 40000 : 10000);
 
   for (guint attempt = 1; attempt <= 2; attempt++)
     {
@@ -3394,7 +3395,7 @@ gdix51c0_capture_image_raw (FpiDeviceGdix51c0 *self,
        * it so the finished image is picked up on the next poll. */
       {
         guint settle_ms = (guint) GDIX51C0_DEV_ENV_INT (
-          "GDIX51C0_CAPTURE_SETTLE_MS", 80);
+          "GDIX51C0_CAPTURE_SETTLE_MS", gdix51c0_is_mrgf () ? 120 : 80);
         gdix51c0_listener_set_suppress (self->listener, TRUE);
         g_usleep ((gulong) settle_ms * 1000);
         gdix51c0_listener_set_suppress (self->listener, FALSE);
